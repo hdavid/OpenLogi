@@ -74,8 +74,11 @@ enum SessionState {
     /// confirmed with a `0x4a` notification that the lock is open. The write
     /// ACK only says the receiver took the request.
     UnifyingOpening,
-    /// Unifying: the receiver confirmed the pairing lock is open.
-    UnifyingPairing,
+    /// Unifying: the receiver confirmed the pairing lock is open. `announced`
+    /// is a device that connected before its radio link was up.
+    UnifyingPairing {
+        announced: Option<u8>,
+    },
 }
 
 impl From<ReceiverFamily> for SessionState {
@@ -96,7 +99,7 @@ impl SessionState {
             Self::UnifyingOpening => {
                 write_register(channel, UNIFYING_PAIRING, [0x01, 0x00, DISCOVERY_TIMEOUT]).await
             }
-            Self::BoltPairing(_) | Self::UnifyingPairing => {
+            Self::BoltPairing(_) | Self::UnifyingPairing { .. } => {
                 unreachable!("a session starts in receiver-open state")
             }
         }
@@ -110,27 +113,54 @@ impl SessionState {
                 });
                 Ok(())
             }
-            Self::UnifyingOpening | Self::UnifyingPairing => Err(PairingError::UnsupportedCommand),
+            Self::UnifyingOpening | Self::UnifyingPairing { .. } => {
+                Err(PairingError::UnsupportedCommand)
+            }
         }
     }
 
-    /// Applies a Unifying `0x4a` lock-state notification. `Ok(true)` when it
-    /// confirms the lock just opened, which starts the search.
-    fn unifying_lock(&mut self, open: bool, error: u8) -> Result<bool, PairingError> {
+    /// Applies a Unifying `0x4a` lock-state notification, returning what to
+    /// tell the user: the search started, or a device was paired.
+    fn unifying_lock(
+        &mut self,
+        open: bool,
+        error: u8,
+    ) -> Result<Option<PairingEvent>, PairingError> {
         if error != 0 {
             return Err(PairingError::Device(error));
         }
         match (open, &*self) {
             (true, Self::UnifyingOpening) => {
-                *self = Self::UnifyingPairing;
-                Ok(true)
+                *self = Self::UnifyingPairing { announced: None };
+                Ok(Some(PairingEvent::Searching))
             }
-            (true, _) => Ok(false),
+            (true, _) => Ok(None),
             // Closed before it was ever reported open.
             (false, Self::UnifyingOpening) => Err(lock_not_opened()),
+            // A clean close confirms the device announced while the lock was open.
+            (
+                false,
+                Self::UnifyingPairing {
+                    announced: Some(slot),
+                },
+            ) => Ok(Some(PairingEvent::Paired { slot: *slot })),
             // Lock closed without a connection notification: nothing paired.
             (false, _) => Err(PairingError::Timeout),
         }
+    }
+
+    /// Applies a `0x41` connection notification. A device with its link up
+    /// while a Unifying lock is open is paired; without its link it is only
+    /// remembered until the lock closes.
+    fn connection(&mut self, slot: u8, established: bool) -> Option<PairingEvent> {
+        let Self::UnifyingPairing { announced } = self else {
+            return None;
+        };
+        if established {
+            return Some(PairingEvent::Paired { slot });
+        }
+        *announced = Some(slot);
+        None
     }
 }
 
@@ -624,17 +654,19 @@ async fn drive(
                         return Ok(());
                     }
                     Notification::PairingError(code) => return Err(PairingError::Device(code)),
-                    Notification::Connected { slot, established }
-                        if matches!(state, SessionState::UnifyingPairing) => {
-                        if established {
-                            let _ = events.send(PairingEvent::Paired { slot });
+                    Notification::Connected { slot, established } => {
+                        if let Some(paired) = state.connection(slot, established) {
+                            let _ = events.send(paired);
                             return Ok(());
                         }
                     }
-                    Notification::Connected { .. } => {}
                     Notification::UnifyingLock { open, error } => {
-                        if state.unifying_lock(open, error)? {
-                            let _ = events.send(PairingEvent::Searching);
+                        if let Some(event) = state.unifying_lock(open, error)? {
+                            let done = matches!(event, PairingEvent::Paired { .. });
+                            let _ = events.send(event);
+                            if done {
+                                return Ok(());
+                            }
                         }
                     }
                 }
@@ -702,7 +734,7 @@ async fn cancel(channel: &HidppChannel, state: &SessionState) {
         }
         // The lock may have opened without the notification arriving, so a
         // session still waiting for it closes the lock as well.
-        SessionState::UnifyingOpening | SessionState::UnifyingPairing => {
+        SessionState::UnifyingOpening | SessionState::UnifyingPairing { .. } => {
             write_register(channel, UNIFYING_PAIRING, [0x02, 0x00, 0x00]).await
         }
     };
@@ -710,7 +742,9 @@ async fn cancel(channel: &HidppChannel, state: &SessionState) {
         let phase = match state {
             SessionState::BoltDiscovery(_) => "Bolt discovery",
             SessionState::BoltPairing(_) => "Bolt pairing",
-            SessionState::UnifyingOpening | SessionState::UnifyingPairing => "Unifying pairing",
+            SessionState::UnifyingOpening | SessionState::UnifyingPairing { .. } => {
+                "Unifying pairing"
+            }
         };
         debug!(phase, ?e, "cancel write failed");
     }

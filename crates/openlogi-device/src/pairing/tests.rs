@@ -604,6 +604,41 @@ async fn a_lock_confirmation_that_beat_the_write_ack_still_counts() {
     assert_eq!(reports, unifying_setup_reports());
 }
 
+/// Seen on a c52b receiver with MX Keys: the new device is announced with its
+/// link not yet established, and the receiver then closes the lock cleanly.
+#[tokio::test]
+async fn a_device_paired_before_its_link_is_up_counts_as_paired() {
+    let (result, events, reports, _) = run_unifying_session(vec![
+        unifying_lock(true, 0),
+        device_connection(1, false),
+        unifying_lock(false, 0),
+    ])
+    .await;
+    result.expect("a clean lock close after a new connection is a pairing");
+    assert!(
+        matches!(
+            events.as_slice(),
+            [PairingEvent::Searching, PairingEvent::Paired { slot: 1 }]
+        ),
+        "{events:?}"
+    );
+    assert_eq!(reports, unifying_setup_reports());
+}
+
+#[tokio::test]
+async fn an_offline_announcement_does_not_hide_a_failed_lock() {
+    let (result, ..) = run_unifying_session(vec![
+        unifying_lock(true, 0),
+        device_connection(1, false),
+        unifying_lock(false, 0x01),
+    ])
+    .await;
+    assert!(
+        matches!(result, Err(PairingError::Device(0x01))),
+        "{result:?}"
+    );
+}
+
 /// A Unifying `0x4a` lock-state notification.
 fn unifying_lock(open: bool, error: u8) -> HidppMessage {
     let mut data = [0u8; SHORT_REPORT_LENGTH - 1];
